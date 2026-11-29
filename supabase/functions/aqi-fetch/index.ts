@@ -619,6 +619,16 @@ Deno.serve(async (req) => {
 
     await adminClient.from("aqi_cache").upsert(row, { onConflict: "cache_key" });
 
+    console.info(
+      JSON.stringify({
+        event: "aqi_fetch_ok",
+        provider: row.provider,
+        city: row.coarse_city,
+        india_naqi: row.india_naqi,
+        us_aqi: row.us_aqi,
+      }),
+    );
+
     return new Response(
       JSON.stringify({ ...row, is_stale: false, cache_hit: false }),
       {

@@ -155,35 +155,100 @@ async function fetchWithTimeout(
   }
 }
 
+function extractJsonObject(raw: string): unknown {
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error("Invalid JSON output from model");
+  }
+}
+
 async function callGeminiJson(
   systemPrompt: string,
   userPrompt: string,
   apiKey: string,
 ): Promise<unknown> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-  const res = await fetchWithTimeout(
-    url,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.5,
-          maxOutputTokens: 450,
-        },
-      }),
-    },
-    6000,
-  );
+  const configured = Deno.env.get("GEMINI_MODEL");
+  const models = configured
+    ? [configured]
+    : ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.8-flash"];
 
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error("Empty Gemini response");
-  return JSON.parse(text);
+  let lastErr: Error | null = null;
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.5,
+            maxOutputTokens: 600,
+          },
+        }),
+      },
+      6000,
+    );
+
+    if (res.status === 404 || res.status === 503 || res.status === 429) {
+      lastErr = new Error(`Gemini HTTP ${res.status} for ${model}`);
+      continue;
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 160)}`);
+    }
+    const data = await res.json();
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) throw new Error("Empty Gemini response");
+    return extractJsonObject(text);
+  }
+
+  throw lastErr ?? new Error("Gemini models unavailable");
+}
+
+async function resolveGroqFallbackModel(apiKey: string): Promise<string | null> {
+  try {
+    const res = await fetchWithTimeout(
+      "https://api.groq.com/openai/v1/models",
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${apiKey}` },
+      },
+      3000,
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const ids: string[] = Array.isArray(json?.data)
+      ? json.data
+          .map((m: { id?: string }) => m.id)
+          .filter((id: unknown): id is string => typeof id === "string")
+      : [];
+    return (
+      ids.find(
+        (id) =>
+          !id.includes("whisper") &&
+          !id.includes("guard") &&
+          !id.includes("tts") &&
+          !id.includes("safeguard"),
+      ) ?? null
+    );
+  } catch {
+    return null;
+  }
 }
 
 async function callGroqJson(
@@ -191,33 +256,51 @@ async function callGroqJson(
   userPrompt: string,
   apiKey: string,
 ): Promise<unknown> {
-  const res = await fetchWithTimeout(
-    "https://api.groq.com/openai/v1/chat/completions",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
+  const initialModel = Deno.env.get("GROQ_MODEL") ?? "openai/gpt-oss-20b";
+  const attempt = async (model: string, useJsonMode: boolean) =>
+    fetchWithTimeout(
+      "https://api.groq.com/openai/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          ...(useJsonMode ? { response_format: { type: "json_object" } } : {}),
+          temperature: 0.5,
+          max_tokens: 1024,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
       },
-      body: JSON.stringify({
-        model: "llama-3.1-8b-instant",
-        response_format: { type: "json_object" },
-        temperature: 0.5,
-        max_tokens: 450,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    },
-    5000,
-  );
+      5500,
+    );
 
-  if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
+  let activeModel = initialModel;
+  let res = await attempt(activeModel, true);
+  if (res.status === 404) {
+    const discovered = await resolveGroqFallbackModel(apiKey);
+    if (discovered && discovered !== activeModel) {
+      activeModel = discovered;
+      res = await attempt(activeModel, true);
+    }
+  }
+  if (res.status === 400) {
+    res = await attempt(activeModel, false);
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Groq HTTP ${res.status}: ${errText.slice(0, 160)}`);
+  }
   const data = await res.json();
   const text = data?.choices?.[0]?.message?.content;
   if (!text) throw new Error("Empty Groq response");
-  return JSON.parse(text);
+  return extractJsonObject(text);
 }
 
 Deno.serve(async (req) => {
@@ -358,6 +441,16 @@ Use ONLY the provided AQI data. Never invent numbers or diagnose medical conditi
         expires_at: expiresAt,
       });
 
+      console.info(
+        JSON.stringify({
+          event: "genai_daily_plan_ok",
+          source,
+          cached: false,
+          city: body.coarse_city,
+          band,
+        }),
+      );
+
       return new Response(JSON.stringify({ ...plan, source, cached: false }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -458,6 +551,16 @@ Never invent AQI readings. If the user asks about medical symptoms or health con
       coarse_city: body.coarse_city,
       source,
     });
+
+    console.info(
+      JSON.stringify({
+        event: "genai_chat_ok",
+        source,
+        city: body.coarse_city,
+        band,
+        disclaimer_needed: chatReply.disclaimer_needed,
+      }),
+    );
 
     return new Response(JSON.stringify({ ...chatReply, source }), {
       status: 200,
